@@ -1,249 +1,126 @@
-#include <errno.h>
-#include <limits.h>
+#define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
-
 #include <time.h>
 #include <unistd.h>
+#include <stdio.h>
+#include <limits.h>
+#include <stdint.h>
 
-enum { MAX_THREADS = 1024, MAX_SIZE = 1 << 24, VALUE_COUNT = 1 << 16 };
-static unsigned histogram[VALUE_COUNT];
+#define MAX_N (1 << 22)
+static int a[MAX_N];
 
-struct Sort {
-    int *values;
-    unsigned length;
-    unsigned threads;
-    int cancelled;
-    pthread_mutex_t gate;
-    pthread_barrier_t stage;
-};
-
-struct Worker {
-    Sort *sort;
-    unsigned id;
-};
-
-struct Line {
-    char data[256];
-    unsigned length;
-};
-
-static void append(Line *line, const char *s)
+static void merge(int lo, int n, int step)
 {
-    while (*s) line->data[line->length++] = *s++;
-}
-
-static void number(Line *line, unsigned long long value)
-{
-    char reversed[24];
-    unsigned count = 0;
-    do {
-        reversed[count++] = '0' + value % 10;
-        value /= 10;
-    } while (value);
-    while (count) line->data[line->length++] = reversed[--count];
-}
-
-static void emit(int fd, const Line *line)
-{
-    unsigned sent = 0;
-    while (sent < line->length) {
-        ssize_t bytes = write(fd, line->data + sent, line->length - sent);
-        if (bytes < 0 && errno == EINTR) continue;
-        if (bytes <= 0) break;
-        sent += (unsigned)bytes;
+    int next = 2 * step;
+    if (next < n) {
+        merge(lo, n, next);
+        merge(lo + step, n, next);
     }
-}
-
-static int fail(const char *message)
-{
-    Line line{};
-    append(&line, message);
-    append(&line, "\n");
-    emit(STDERR_FILENO, &line);
-    return 1;
-}
-
-static int equal(const char *a, const char *b)
-{
-    while (*a && *a == *b) { ++a; ++b; }
-    return *a == *b;
-}
-
-static int parse(const char *s, unsigned limit, unsigned *out)
-{
-    unsigned value = 0;
-    if (!*s) return 0;
-    for (; *s; ++s) {
-        if (*s < '0' || *s > '9') return 0;
-        unsigned digit = (unsigned)(*s - '0');
-        if (value > limit / 10 || (value == limit / 10 && digit > limit % 10))
-            return 0;
-        value = value * 10 + digit;
-    }
-    *out = value;
-    return 1;
-}
-
-static void compare_layer(int *values, unsigned half, unsigned stride,
-                          unsigned begin, unsigned end)
-{
-    while (begin < end) {
-        unsigned group = begin / stride;
-        unsigned offset = begin % stride;
-        unsigned count = stride - offset;
-        if (count > end - begin) count = end - begin;
-
-        unsigned left = 2 * group * stride + offset;
-        if (stride < half) left += stride;
-        if (left / (2 * half) == (left + stride) / (2 * half)) {
-            for (unsigned i = left; i < left + count; ++i) {
-                int &a = values[i];
-                int &b = values[i + stride];
-                if (a > b) {
-                    int temp = a;
-                    a = b;
-                    b = temp;
-                }
-            }
-        }
-        begin += count;
-    }
-}
-
-static void sort_range(Sort &sort, unsigned id)
-{
-    unsigned pairs = sort.length / 2;
-    unsigned parts = sort.threads ? sort.threads : 1;
-    unsigned begin = static_cast<unsigned long long>(pairs) * id / parts;
-    unsigned end = static_cast<unsigned long long>(pairs) * (id + 1) / parts;
-
-    for (unsigned half = 1; half < sort.length; half *= 2) {
-        for (unsigned stride = half; stride > 0; stride /= 2) {
-            compare_layer(sort.values, half, stride, begin, end);
-            if (sort.threads > 1) pthread_barrier_wait(&sort.stage);
+    int first = next < n ? lo + step : lo;
+    for (int i = first; i + step < lo + n; i += next) {
+        if (a[i] > a[i + step]) {
+            int tmp = a[i];
+            a[i] = a[i + step];
+            a[i + step] = tmp;
         }
     }
 }
 
-static void *worker_main(void *arg)
+static void sequential(int lo, int n)
 {
-    auto *worker = static_cast<Worker *>(arg);
-    Sort *sort = worker->sort;
-    pthread_mutex_lock(&sort->gate);
-    int cancelled = sort->cancelled;
-    pthread_mutex_unlock(&sort->gate);
-    if (!cancelled) sort_range(*sort, worker->id);
-    return nullptr;
+    if (n < 2) return;
+    sequential(lo, n / 2);
+    sequential(lo + n / 2, n / 2);
+    merge(lo, n, 1);
 }
 
-static int parallel(Sort *sort, unsigned hold)
+struct task { int lo, n, threads; };
+
+static void *parallel(void *arg)
 {
-    pthread_t workers[MAX_THREADS - 1];
-    Worker args[MAX_THREADS - 1];
-    if (pthread_mutex_init(&sort->gate, 0)) return 0;
-    if (pthread_barrier_init(&sort->stage, 0, sort->threads)) {
-        pthread_mutex_destroy(&sort->gate);
-        return 0;
+    struct task t = *(struct task *)arg;
+    if (t.threads == 1 || t.n < 2) {
+        sequential(t.lo, t.n);
+        return NULL;
     }
-
-    pthread_mutex_lock(&sort->gate);
-    unsigned created = 0;
-    for (; created + 1 < sort->threads; ++created) {
-        args[created] = Worker{ sort, created + 1 };
-        if (pthread_create(&workers[created], 0, worker_main, &args[created])) break;
+    int half = t.n / 2;
+    struct task left = {t.lo, half, t.threads / 2};
+    struct task right = {t.lo + half, half, t.threads - left.threads};
+    pthread_t id;
+    if (pthread_create(&id, NULL, parallel, &left) != 0) {
+        dprintf(2, "pthread_create failed\n");
+        _exit(1);
     }
-    sort->cancelled = created + 1 != sort->threads;
-    if (!sort->cancelled && hold) {
-        Line line{};
-        append(&line, "PID ");
-        number(&line, (unsigned)getpid());
-        append(&line, "\n");
-        emit(STDERR_FILENO, &line);
-        while ((hold = sleep(hold)) != 0) {}
-    }
-    pthread_mutex_unlock(&sort->gate);
-
-    if (!sort->cancelled) sort_range(*sort, 0);
-    for (unsigned i = 0; i < created; ++i) pthread_join(workers[i], 0);
-    pthread_barrier_destroy(&sort->stage);
-    pthread_mutex_destroy(&sort->gate);
-    return !sort->cancelled;
+    parallel(&right);
+    if (pthread_join(id, NULL) != 0) _exit(1);
+    merge(t.lo, t.n, 1);
+    return NULL;
 }
 
-static int usage()
+static int number(const char *s)
 {
-    return fail("Usage: batcher [-n 1..16777216] [-t 0..1024] [-s NONZERO] [--hold 1..120]");
+    int neg = (*s == '-');
+    if (neg) ++s;
+    if (!*s) goto invalid;
+    int64_t v = 0;
+    while (*s) {
+        if (*s < '0' || *s > '9') goto invalid;
+        v = 10 * v + (*s++ - '0');
+        if (v > (int64_t)INT_MAX + neg) goto invalid;
+    }
+    return (int)(neg ? -v : v);
+invalid:
+    dprintf(2, "Invalid integer\n");
+    _exit(2);
+}
+
+static double milliseconds(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return 1000.0 * t.tv_sec + t.tv_nsec / 1000000.0;
 }
 
 int main(int argc, char **argv)
 {
-    unsigned n = 1 << 20, threads = 0, seed = 42, hold = 0;
-    for (int i = 1; i < argc; i += 2) {
-        unsigned *target, limit;
-        if (i + 1 == argc) return usage();
-        if (equal(argv[i], "-n")) { target = &n; limit = MAX_SIZE; }
-        else if (equal(argv[i], "-t")) { target = &threads; limit = MAX_THREADS; }
-        else if (equal(argv[i], "-s")) { target = &seed; limit = UINT_MAX; }
-        else if (equal(argv[i], "--hold")) { target = &hold; limit = 120; }
-        else return usage();
-        if (!parse(argv[i + 1], limit, target)) return usage();
+    int pos = 1, threads = 0;
+    if (argc > 2 && argv[1][0] == '-' && argv[1][1] == 't' && !argv[1][2]) {
+        threads = number(argv[2]);
+        if (threads < 1) return 2;
+        pos = 3;
     }
-    if (!n || !seed || (hold && !threads)) return usage();
-
-    unsigned length = 1;
-    while (length < n) length <<= 1;
-    int *values = new int[length];
-    unsigned state = seed;
-    for (unsigned i = 0; i < n; ++i) {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        unsigned index = state & (VALUE_COUNT - 1);
-        ++histogram[index];
-        values[i] = (int)index - VALUE_COUNT / 2;
+    int generated = argc > pos && argv[pos][0] == '-' &&
+                    argv[pos][1] == 'n' && !argv[pos][2];
+    if (argc <= pos || (generated && argc != pos + 2)) {
+        dprintf(2, "Usage: main [-t threads] -n size | main [-t threads] values...\n");
+        return 2;
     }
-    for (unsigned i = n; i < length; ++i) values[i] = INT_MAX;
-
-    Sort sort{};
-    sort.values = values;
-    sort.length = length;
-    sort.threads = threads;
-    struct timespec start, end;
-    if (clock_gettime(CLOCK_MONOTONIC, &start)) return fail("clock_gettime failed");
-    if (threads) {
-        if (!parallel(&sort, hold)) return fail("pthread initialization or creation failed");
-    } else {
-        sort_range(sort, 0);
+    int n = generated ? number(argv[pos + 1]) : argc - pos;
+    if (n < 1 || n > MAX_N) {
+        dprintf(2, "Size must be in [1, %d]\n", MAX_N);
+        return 2;
     }
-    if (clock_gettime(CLOCK_MONOTONIC, &end)) return fail("clock_gettime failed");
-
-    unsigned position = 0;
-    for (unsigned index = 0; index < VALUE_COUNT; ++index) {
-        for (unsigned count = 0; count < histogram[index]; ++count) {
-            if (values[position++] != (int)index - VALUE_COUNT / 2)
-                return fail("sort verification failed");
-        }
+    uint32_t seed = 1;
+    for (int i = 0; i < n; ++i) {
+        seed = 1664525u * seed + 1013904223u;
+        a[i] = generated ? (int)(seed >> 1) : number(argv[pos + i]);
     }
-    for (; position < length; ++position)
-        if (values[position] != INT_MAX) return fail("padding verification failed");
-    delete[] values;
+    int size = 1;
+    while (size < n) size *= 2;
+    for (int i = n; i < size; ++i) a[i] = INT_MAX;
 
-    long long nanoseconds = (end.tv_sec - start.tv_sec) * 1000000000LL
-                          + end.tv_nsec - start.tv_nsec;
-    unsigned long long micros = (unsigned long long)(nanoseconds + 500) / 1000;
-    Line line{};
-    number(&line, n);
-    append(&line, ",");
-    number(&line, seed);
-    append(&line, ",");
-    number(&line, threads);
-    append(&line, ",");
-    number(&line, micros / 1000);
-    append(&line, ".");
-    if (micros % 1000 < 100) append(&line, "0");
-    if (micros % 1000 < 10) append(&line, "0");
-    number(&line, micros % 1000);
-    append(&line, ",OK\n");
-    emit(STDOUT_FILENO, &line);
+    struct task root = {0, size, threads};
+    double start = milliseconds();
+    if (threads) parallel(&root);
+    else sequential(0, size);
+    double elapsed = milliseconds() - start;
+
+    for (int i = 1; i < n; ++i)
+        if (a[i - 1] > a[i]) return 1;
+    if (!generated) {
+        for (int i = 0; i < n; ++i)
+            dprintf(1, "%d%c", a[i], i + 1 == n ? '\n' : ' ');
+    }
+    dprintf(1, "n=%d time_ms=%.3f OK\n", n, elapsed);
     return 0;
 }
