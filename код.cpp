@@ -16,7 +16,12 @@ static void merge(int lo, int n, int step)
         merge(lo, n, next);
         merge(lo + step, n, next);
     }
-    int first = next < n ? lo + step : lo;
+    int first;
+    if (next < n) {
+        first = lo + step;
+    } else {
+        first = lo;
+    }
     for (int i = first; i + step < lo + n; i += next) {
         if (a[i] > a[i + step]) {
             int tmp = a[i];
