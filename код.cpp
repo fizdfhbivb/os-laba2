@@ -66,15 +66,20 @@ static int number(const char *s)
 {
     int neg = (*s == '-');
     if (neg) ++s;
-    if (!*s) goto invalid;
+
     int64_t v = 0;
-    while (*s) {
-        if (*s < '0' || *s > '9') goto invalid;
-        v = 10 * v + (*s++ - '0');
-        if (v > (int64_t)INT_MAX + neg) goto invalid;
+    int64_t limit = (int64_t)INT_MAX + neg;
+
+    while (1) {
+        if (*s < '0' || *s > '9') break;
+
+        v = 10 * v + (*s - '0');
+        if (v > limit) break;
+
+        ++s;
+        if (*s == '\0') return (int)(neg ? -v : v);
     }
-    return (int)(neg ? -v : v);
-invalid:
+
     dprintf(2, "Invalid integer\n");
     _exit(2);
 }
